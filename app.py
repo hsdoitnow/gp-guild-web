@@ -2,6 +2,7 @@ import os, json, uuid, time, hmac, hashlib, base64, secrets, logging, io
 from datetime import datetime, timezone, date, time as dt_time, timedelta
 from pathlib import Path
 from fastapi import FastAPI, Depends, HTTPException, Query, Request, Response, UploadFile, File
+from starlette.datastructures import UploadFile as FormUploadFile
 from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
@@ -603,6 +604,7 @@ def player_analysis(name:str=Query(...,min_length=1,max_length=100),season_id:in
 # Public guild library backed by a dedicated GitHub release.
 import urllib.request, urllib.error, urllib.parse, re
 LIB_LIMIT=50*1024*1024
+LIB_REQUEST_LIMIT = LIB_LIMIT + 1024 * 1024
 LIB_EXT={'.zip','.7z','.rar','.pdf','.txt','.png','.jpg','.jpeg'}
 def library_config():
     repo=os.getenv('GITHUB_LIBRARY_REPO','')
@@ -612,13 +614,21 @@ def library_config():
         raise HTTPException(503,'자료실 환경변수 설정이 필요합니다.')
     return repo,token,tag
 
+class LibraryRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+library_opener = urllib.request.build_opener(LibraryRedirectHandler())
+
+
 def github_library_call(url,method='GET',data=None,content_type='application/json'):
     _,token,_=library_config()
     if not url.startswith(('https://api.github.com/','https://uploads.github.com/')):
         raise HTTPException(502,'잘못된 저장소 주소입니다.')
     req=urllib.request.Request(url,data=data,method=method,headers={'Authorization':'Bearer '+token,'Accept':'application/vnd.github+json','X-GitHub-Api-Version':'2022-11-28','User-Agent':'GP-Guild-Library','Content-Type':content_type})
     try:
-        with urllib.request.urlopen(req,timeout=90) as res:
+        with library_opener.open(req,timeout=90) as res:
             raw=res.read()
             return json.loads(raw) if raw else None
     except urllib.error.HTTPError as exc:
@@ -629,8 +639,8 @@ def github_library_call(url,method='GET',data=None,content_type='application/jso
 def library_release():
     repo,_,tag=library_config()
     release=github_library_call(f'https://api.github.com/repos/{repo}/releases/tags/{urllib.parse.quote(tag,safe="")}')
-    if release.get('draft') or release.get('prerelease'):
-        raise HTTPException(503,'정식 공개 Release를 설정하세요.')
+    if release.get('draft') or release.get('prerelease') or release.get('immutable'):
+        raise HTTPException(503,'수정 가능한 정식 공개 Release를 설정하세요.')
     return release
 
 def library_assets():
@@ -652,34 +662,67 @@ def library_item(a,s):
 def list_library(s:Session=Depends(db)):
     return sorted([library_item(a,s) for a in library_assets() if a.get('state')=='uploaded'],key=lambda a:a['created_at'],reverse=True)
 
+
+def require_library_admin(request: Request):
+    same_origin(request)
+    require_admin(request)
+
+
+async def library_upload_file(request: Request, _: None = Depends(require_library_admin)):
+    length = request.headers.get('content-length', '')
+    if not length.isascii() or not length.isdecimal() or len(length) > 10:
+        raise HTTPException(411, '업로드 요청 크기를 확인할 수 없습니다.')
+    if int(length) > LIB_REQUEST_LIMIT:
+        raise HTTPException(413, '파일은 최대 50MiB까지 업로드할 수 있습니다.')
+    async with request.form(max_files=1, max_fields=0) as form:
+        file = form.get('file')
+        if not isinstance(file, FormUploadFile):
+            raise HTTPException(400, '파일을 선택하세요.')
+        yield file
+
+
 @app.post('/api/library')
-def upload_library(request:Request,file:UploadFile=File(...),title:str=Query('',max_length=150),description:str=Query('',max_length=1000),s:Session=Depends(db)):
-    same_origin(request);require_admin(request)
+def upload_library(file: UploadFile = Depends(library_upload_file), title: str = Query('', max_length=150), description: str = Query('', max_length=1000), s: Session = Depends(db)):
     name=Path((file.filename or '').replace('\\','/')).name
     ext=Path(name).suffix.lower()
     if ext not in LIB_EXT:raise HTTPException(400,'허용되지 않은 파일 확장자입니다.')
     data=file.file.read(LIB_LIMIT+1)
-    if not data or len(data)>LIB_LIMIT:raise HTTPException(400,'파일 크기는 1바이트~50MiB여야 합니다.')
+    if len(data) > LIB_LIMIT:
+        raise HTTPException(413, '파일은 최대 50MiB까지 업로드할 수 있습니다.')
+    if not data:
+        raise HTTPException(400, '빈 파일은 업로드할 수 없습니다.')
     repo,_,_=library_config();release=library_release()
     stored=uuid.uuid4().hex+ext
     query=urllib.parse.urlencode({'name':stored,'label':name[:200]})
     asset=github_library_call(f'https://uploads.github.com/repos/{repo}/releases/{release["id"]}/assets?{query}','POST',data,'application/octet-stream')
-    s.merge(Setting(key='library:'+str(asset['id']),value=json.dumps({'name':title.strip() or name,'description':description},ensure_ascii=False)))
-    s.commit();return library_item(asset,s)
+    try:
+        s.merge(Setting(key='library:'+str(asset['id']),value=json.dumps({'name':title.strip() or name,'description':description},ensure_ascii=False)))
+        s.commit()
+    except Exception:
+        s.rollback()
+        try:
+            github_library_call(f'https://api.github.com/repos/{repo}/releases/assets/{asset["id"]}', 'DELETE')
+        except HTTPException:
+            logger.exception('Could not clean up library asset %s', asset['id'])
+        raise
+    return library_item(asset, s)
 
 class LibraryEdit(BaseModel):
     name:str=Field(min_length=1,max_length=150)
     description:str=Field(default='',max_length=1000)
 
-@app.patch('/api/library/{asset_id}')
-def edit_library(asset_id:int,body:LibraryEdit,request:Request,s:Session=Depends(db)):
-    same_origin(request);require_admin(request)
+@app.patch('/api/library/{asset_id}', dependencies=[Depends(require_library_admin)])
+def edit_library(asset_id:int,body:LibraryEdit,s:Session=Depends(db)):
     if not any(a['id']==asset_id for a in library_assets()):raise HTTPException(404,'파일이 없습니다.')
-    s.merge(Setting(key='library:'+str(asset_id),value=json.dumps(body.dict(),ensure_ascii=False)));s.commit();return {'ok':True}
+    name = body.name.strip()
+    if not name:
+        raise HTTPException(422, '제목을 입력하세요.')
+    s.merge(Setting(key='library:'+str(asset_id),value=json.dumps({'name':name,'description':body.description},ensure_ascii=False)))
+    s.commit()
+    return {'ok':True}
 
-@app.delete('/api/library/{asset_id}')
-def delete_library(asset_id:int,request:Request,s:Session=Depends(db)):
-    same_origin(request);require_admin(request)
+@app.delete('/api/library/{asset_id}', dependencies=[Depends(require_library_admin)])
+def delete_library(asset_id:int,s:Session=Depends(db)):
     if not any(a['id']==asset_id for a in library_assets()):raise HTTPException(404,'파일이 없습니다.')
     repo,_,_=library_config();github_library_call(f'https://api.github.com/repos/{repo}/releases/assets/{asset_id}','DELETE')
     row=s.get(Setting,'library:'+str(asset_id))
