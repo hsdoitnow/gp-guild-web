@@ -656,11 +656,38 @@ def library_assets():
 def library_item(a,s):
     row=s.get(Setting,'library:'+str(a['id']))
     meta=json.loads(row.value) if row else {}
-    return {'id':a['id'],'name':meta.get('name',a.get('label') or a['name']),'description':meta.get('description',''),'size':a['size'],'created_at':a['created_at'],'download_count':a['download_count'],'url':a['browser_download_url']}
+    return {'id':a['id'],'name':meta.get('name',a.get('label') or a['name']),'description':meta.get('description',''),'size':a['size'],'created_at':a['created_at'],'download_count':a['download_count'],'url':f'/api/library/{a["id"]}/download'}
 
 @app.get('/api/library')
 def list_library(s:Session=Depends(db)):
     return sorted([library_item(a,s) for a in library_assets() if a.get('state')=='uploaded'],key=lambda a:a['created_at'],reverse=True)
+
+
+@app.get('/api/library/{asset_id}/download')
+def download_library(asset_id: int):
+    asset = next((a for a in library_assets() if a['id'] == asset_id and a.get('state') == 'uploaded'), None)
+    if asset is None:
+        raise HTTPException(404, '파일이 없습니다.')
+    repo, _, tag = library_config()
+    url = f'https://github.com/{repo}/releases/download/{urllib.parse.quote(tag, safe="")}/{urllib.parse.quote(asset["name"], safe="")}'
+    filename = Path((asset.get('label') or asset['name']).replace('\\', '/')).name
+    filename = ''.join(char for char in filename if char.isprintable()).strip(' .') or asset['name']
+    try:
+        upstream = urllib.request.urlopen(url, timeout=30)
+    except OSError:
+        raise HTTPException(502, '저장소에서 파일을 내려받을 수 없습니다.') from None
+
+    def stream():
+        with upstream:
+            while chunk := upstream.read(256 * 1024):
+                yield chunk
+
+    headers = {
+        'Content-Disposition': "attachment; filename*=UTF-8''" + urllib.parse.quote(filename, safe=''),
+        'Content-Length': str(asset['size']),
+        'X-Content-Type-Options': 'nosniff',
+    }
+    return StreamingResponse(stream(), media_type='application/octet-stream', headers=headers)
 
 
 def require_library_admin(request: Request):
