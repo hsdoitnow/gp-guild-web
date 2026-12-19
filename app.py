@@ -1,6 +1,7 @@
 import os, json, uuid, time, hmac, hashlib, base64, secrets, logging, io
 from datetime import datetime, timezone, date, time as dt_time, timedelta
 from pathlib import Path
+from typing import Literal
 from fastapi import FastAPI, Depends, HTTPException, Query, Request, Response, UploadFile, File
 from starlette.datastructures import UploadFile as FormUploadFile
 from fastapi.responses import FileResponse, StreamingResponse
@@ -190,6 +191,49 @@ class BulkProfilesIn(BaseModel):
 
 def profile_snapshot(s):
     return {p.name:json.loads(p.roles_json) for p in s.scalars(select(Profile).order_by(Profile.name)).all()}
+
+
+class CopiedParticipant(BaseModel):
+    name: str = Field(min_length=1, max_length=100)
+    role: str = Field(min_length=1, max_length=30)
+    team: Literal['A', 'B'] | None = None
+
+
+class CopiedTeam(BaseModel):
+    mode: Literal['team', 'char']
+    participants: list[CopiedParticipant] = Field(min_length=8, max_length=8)
+
+
+COPIED_TEAM_KEY = 'latest_copied_team'
+
+
+@app.get('/api/latest-copied-team')
+def latest_copied_team(response: Response, s: Session = Depends(db)):
+    response.headers['Cache-Control'] = 'no-store'
+    row = s.get(Setting, COPIED_TEAM_KEY)
+    return json.loads(row.value) if row else None
+
+
+@app.post('/api/latest-copied-team')
+def save_latest_copied_team(body: CopiedTeam, request: Request, s: Session = Depends(db)):
+    same_origin(request)
+    participants = body.participants
+    profiles = profile_snapshot(s)
+    if len({p.name for p in participants}) != 8 or any(
+        p.role not in ROLES or p.role not in profiles.get(p.name, {}) for p in participants
+    ):
+        raise HTTPException(422, '팀원 또는 캐릭터 배정이 올바르지 않습니다.')
+    expected = [(role, team) for role in ROLES for team in ('A', 'B')] if body.mode == 'team' else [(role, None) for role in ROLES for _ in range(2)]
+    if sorted((p.role, p.team or '') for p in participants) != sorted((role, team or '') for role, team in expected):
+        raise HTTPException(422, '팀 조합이 올바르지 않습니다.')
+    data = body.model_dump()
+    data['copied_at'] = datetime.now(timezone.utc).isoformat()
+    # Atomic upsert is supported by PostgreSQL and SQLite.
+    s.execute(text('INSERT INTO settings (key, value) VALUES (:key, :value) '
+                   'ON CONFLICT (key) DO UPDATE SET value = excluded.value'),
+              {'key': COPIED_TEAM_KEY, 'value': json.dumps(data, ensure_ascii=False)})
+    s.commit()
+    return {'ok': True}
 
 def check_bulk(current, proposed, expected):
     if len(proposed)>2000 or len(proposed)!=len(set(proposed)):
