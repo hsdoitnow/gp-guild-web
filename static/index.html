@@ -210,8 +210,32 @@ function getPlayers(){return Array.from({length:8},(_,i)=>player(i).querySelecto
 // Generating more candidates never overwrites the confirmed match.
 const GP_PENDING_KEY='gp_d2r_confirmed_match_v2';
 const GP_LEGACY_PENDING_KEY='gp_d2r_pending_match_v1';
+const GP_COPIED_PLAYERS_KEY='gp_d2r_copied_players_v1';
 let confirmedMatch=null;
 let matchSaving=false;
+function copiedPlayerNames(result){
+  const names=Array.isArray(result?.participants)?result.participants.map(p=>p?.name):null;
+  return Array.isArray(names)&&names.length===8&&names.every(name=>typeof name==='string'&&name.trim())&&new Set(names).size===8?names:null;
+}
+function rememberCopiedPlayers(result){
+  const names=copiedPlayerNames(result);
+  if(!names)return;
+  try{localStorage.setItem(GP_COPIED_PLAYERS_KEY,JSON.stringify(names));}
+  catch(e){toast('최근 팀원 저장 실패: 브라우저 저장 공간 또는 설정을 확인하세요.');}
+}
+function restoreCopiedPlayers(){
+  let names=copiedPlayerNames(confirmedMatch);
+  try{
+    const saved=JSON.parse(localStorage.getItem(GP_COPIED_PLAYERS_KEY));
+    if(Array.isArray(saved)&&saved.length===8&&saved.every(name=>typeof name==='string'&&name.trim())&&new Set(saved).size===8)names=saved;
+    else if(names)localStorage.setItem(GP_COPIED_PLAYERS_KEY,JSON.stringify(names));
+  }catch(e){console.warn('Copied players restore failed',e)}
+  if(!names)return;
+  names.forEach((name,i)=>{
+    player(i).querySelector('.name').value=name;
+    applyProfile(i);
+  });
+}
 function updateConfirmedUI(){
   const has=!!(confirmedMatch&&confirmedMatch.generation_id);
   $('recordBox').classList.toggle('hidden',!has);
@@ -271,15 +295,17 @@ function announce(){if(last.mode==='char')return roles.map(r=>`${r}(${last.parti
 async function copyResult(){
  if(!last)return toast('먼저 조합을 생성하세요.');
  try{
+   const copied=last;
    await navigator.clipboard.writeText(announce());
-   if(last.mode==='team'&&last.generation_id){
+   rememberCopiedPlayers(copied);
+   if(copied.mode==='team'&&copied.generation_id){
      // Preserve the precise candidate (including its server generation ID).
-     confirmedMatch=JSON.parse(JSON.stringify(last));
+     confirmedMatch=JSON.parse(JSON.stringify(copied));
      persistPendingMatch();updateConfirmedUI();
    }
-   history.push(last.assignment);history=history.slice(-10);
+   history.push(copied.assignment);history=history.slice(-10);
    genCount=0;$('genCount').textContent='생성 횟수: 0';
-   toast(last.mode==='team'?'공지용 결과 복사 및 경기 확정 저장 완료':'공지용 결과가 복사되었습니다.');
+   toast(copied.mode==='team'?'공지용 결과 복사 및 경기 확정 저장 완료':'공지용 결과가 복사되었습니다.');
  }catch(e){toast('복사 실패: HTTPS 접속 및 클립보드 권한을 확인하세요.')}
 }
 async function recordMatch(winner){
@@ -581,6 +607,7 @@ async function init(){
   $('profileRoles').innerHTML=roles.map(r=>`<div class="role"><label><input type="checkbox" data-role="${r}" onchange="this.parentElement.nextElementSibling.disabled=!this.checked"> ${r}</label><select data-role="${r}" disabled>${tiers.map(t=>`<option>${t}</option>`).join('')}</select></div>`).join('');
   $('seasonEdit').addEventListener('change',editSeasonForm);
   restorePendingMatch();
+  restoreCopiedPlayers();
   // A failed request must not interrupt recovery or block subsequent initialization.
   const tasks=[
     async()=>{const cfg=await api('/config');scores=cfg.scores;drawScores()},
