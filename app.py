@@ -202,6 +202,7 @@ class CopiedParticipant(BaseModel):
 class CopiedTeam(BaseModel):
     mode: Literal['team', 'char']
     participants: list[CopiedParticipant] = Field(min_length=8, max_length=8)
+    generation_id: uuid.UUID | None = None
 
 
 COPIED_TEAM_KEY = 'latest_copied_team'
@@ -211,22 +212,47 @@ COPIED_TEAM_KEY = 'latest_copied_team'
 def latest_copied_team(response: Response, s: Session = Depends(db)):
     response.headers['Cache-Control'] = 'no-store'
     row = s.get(Setting, COPIED_TEAM_KEY)
-    return json.loads(row.value) if row else None
+    if not row:
+        return None
+    data = json.loads(row.value)
+    generation_id = data.get('generation_id')
+    if generation_id:
+        data['record_status'] = 'pending' if s.get(Setting, 'pending:'+generation_id) else 'recorded'
+    else:
+        data['record_status'] = 'unavailable'
+    return data
 
 
 @app.post('/api/latest-copied-team')
 def save_latest_copied_team(body: CopiedTeam, request: Request, s: Session = Depends(db)):
     same_origin(request)
     participants = body.participants
-    profiles = profile_snapshot(s)
-    if len({p.name for p in participants}) != 8 or any(
-        p.role not in ROLES or p.role not in profiles.get(p.name, {}) for p in participants
-    ):
-        raise HTTPException(422, '팀원 또는 캐릭터 배정이 올바르지 않습니다.')
-    expected = [(role, team) for role in ROLES for team in ('A', 'B')] if body.mode == 'team' else [(role, None) for role in ROLES for _ in range(2)]
-    if sorted((p.role, p.team or '') for p in participants) != sorted((role, team or '') for role, team in expected):
-        raise HTTPException(422, '팀 조합이 올바르지 않습니다.')
-    data = body.model_dump()
+    data = {'mode': body.mode, 'participants': [p.model_dump() for p in participants]}
+    if body.mode == 'team':
+        if not body.generation_id:
+            raise HTTPException(422, '팀 생성 결과를 다시 생성한 후 복사해 주세요.')
+        generation_id = str(body.generation_id)
+        pending_row = s.execute(select(Setting).where(
+            Setting.key == 'pending:'+generation_id).with_for_update()).scalar_one_or_none()
+        if not pending_row:
+            raise HTTPException(409, '이미 기록되었거나 만료된 경기입니다.')
+        pending = json.loads(pending_row.value)
+        canonical = [{key: p[key] for key in ('name', 'role', 'team')} for p in pending['participants']]
+        if sorted((p.name, p.role, p.team or '') for p in participants) != sorted(
+            (p['name'], p['role'], p['team']) for p in canonical
+        ):
+            raise HTTPException(422, '팀 생성 결과와 일치하지 않습니다.')
+        scores = pending['scores']
+        data.update(participants=canonical, generation_id=generation_id, scores=scores,
+                    diff=abs(scores['A']-scores['B']))
+    else:
+        profiles = profile_snapshot(s)
+        if len({p.name for p in participants}) != 8 or any(
+            p.team is not None or p.role not in ROLES or p.role not in profiles.get(p.name, {}) for p in participants
+        ):
+            raise HTTPException(422, '팀원 또는 캐릭터 배정이 올바르지 않습니다.')
+        if any(sum(p.role == role for p in participants) != 2 for role in ROLES):
+            raise HTTPException(422, '캐릭터 조합이 올바르지 않습니다.')
     data['copied_at'] = datetime.now(timezone.utc).isoformat()
     # Atomic upsert is supported by PostgreSQL and SQLite.
     s.execute(text('INSERT INTO settings (key, value) VALUES (:key, :value) '
